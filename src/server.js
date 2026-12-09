@@ -401,7 +401,8 @@ app.post('/api/auth/register', registrationLimiter, asyncRoute(async (req, res) 
     const mobile = String(phone || '').trim();
     const roll = String(rollNo || '').trim().toUpperCase();
 
-    // Privileged roles are provisioned by an administrator, never self-selected.\n    const allowedRegistrationRoles = ['student', 'faculty', 'guest'];
+    // Privileged roles are provisioned by an administrator, never self-selected.
+    const allowedRegistrationRoles = ['student', 'faculty', 'guest'];
     if (!allowedRegistrationRoles.includes(requestedRole)) {
         return res.status(400).json({ error: 'New accounts can be created as Student, Faculty or Guest.' });
     }
@@ -2299,10 +2300,16 @@ app.use('/api', (req, res) => {
 // =====================================================
 
 app.use((error, req, res, next) => {
-    console.error(
-        'Server error:',
-        error.code || error.message
-    );
+    console.error('Server error details:', {
+    method: req.method,
+    path: req.originalUrl,
+    code: error.code,
+    message: error.message,
+    errno: error.errno,
+    sqlState: error.sqlState,
+    fatal: error.fatal,
+    stack: error.stack
+});
 
     if (res.headersSent) return next(error);
 
@@ -2418,6 +2425,9 @@ async function startServer() {
             }
         };
         await ensureColumn('users', 'roll_no', 'CHAR(8) NULL');
+        // Older databases may not yet have the optional department field used by
+        // Student/Faculty/Guest registration inserts. Add it safely in place.
+        await ensureColumn('users', 'department', 'VARCHAR(100) NULL');
         await ensureColumn('users', 'avatar_url', 'TEXT NULL');
         await ensureColumn('users', 'semester', 'TINYINT UNSIGNED NULL');
         await ensureColumn('direct_messages', 'photo_url', 'TEXT NULL');
