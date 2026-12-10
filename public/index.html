@@ -596,6 +596,10 @@
                     Phone number
                     <input autocomplete="tel" name="phone" required="" type="tel"/>
 </label>
+<label id="emailWrap" class="hide">
+                    Email address (for OTP verification)
+                    <input autocomplete="email" name="email" type="email" maxlength="254" placeholder="you@example.com"/>
+</label>
 <label id="deptWrap">
                     Department
                     <select name="department"></select>
@@ -609,14 +613,24 @@
                     <input autocomplete="current-password" minlength="10" name="password" required="" type="password"/>
 </label>
 <button class="gold submit" type="submit">Continue ↗</button>
+<div id="registrationOtpPanel" class="hide">
+<label>Email verification code<input name="registrationOtp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="6-digit OTP"/></label>
+<button id="verifyRegistrationOtp" class="gold submit" type="button">Verify email &amp; create account</button>
+<p id="registrationOtpHint" class="auth-otp-hint"></p>
+</div>
 <p id="forgotLinkWrap" class="forgot-link-wrap"><a id="forgotPasswordLink" class="text-link" href="#forgot-password">Forgot password?</a></p>
 <p id="msg" role="alert"></p>
 </form>
 <form id="forgotPasswordForm" class="hide" novalidate>
+<label>Registered email address<input name="resetEmail" type="email" maxlength="254" required placeholder="Your registered email"/></label>
 <label>Registered mobile number<input name="resetPhone" type="tel" inputmode="numeric" maxlength="10" required placeholder="10-digit mobile number"/></label>
 <label>Student roll number<input name="resetRollNo" maxlength="8" required placeholder="12ABC123"/></label>
+<button id="requestResetOtp" class="gold submit" type="button">Send password reset OTP</button>
+<div id="resetOtpPanel" class="hide">
+<label>Email verification code<input name="resetOtp" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="6-digit OTP"/></label>
 <label>New password<input name="newPassword" type="password" minlength="10" maxlength="128" autocomplete="new-password" required placeholder="At least 10 characters"/></label>
-<button class="gold submit" type="submit">Reset password</button>
+<button class="gold submit" type="submit">Verify OTP &amp; reset password</button>
+</div>
 <button id="backToLogin" type="button" class="text-link">Back to sign in</button>
 <p id="resetMsg" role="alert"></p>
 </form>

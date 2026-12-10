@@ -129,6 +129,11 @@ function initialize() {
     } else {
         console.error('Authentication form not found. Check id="authForm".');
     }
+    $('#verifyRegistrationOtp')?.addEventListener('click', verifyRegistrationOtp);
+    $('#authForm [name="registrationOtp"]')?.addEventListener('keydown', event => {
+        if (event.key === 'Enter') { event.preventDefault(); verifyRegistrationOtp(); }
+    });
+    $('#requestResetOtp')?.addEventListener('click', requestPasswordResetOtp);
 
     $('#openLogin')?.addEventListener('click', () => openAuth('login'));
     $('#openRegister')?.addEventListener('click', () => openAuth('register'));
@@ -151,9 +156,11 @@ function initialize() {
         $('#forgotPasswordForm')?.classList.remove('hide');
         $('#resetMsg').textContent = '';
         $('#forgotPasswordForm')?.reset();
+        $('#resetOtpPanel')?.classList.add('hide');
     });
     $('#backToLogin')?.addEventListener('click', () => {
         $('#forgotPasswordForm')?.classList.add('hide');
+        $('#resetOtpPanel')?.classList.add('hide');
         $('#authForm')?.classList.remove('hide');
     });
     $('#forgotPasswordForm')?.addEventListener('submit', resetForgottenPassword);
@@ -271,11 +278,16 @@ function openAuth(type) {
     if (form.elements.role) form.elements.role.value = 'student';
     $('#authForm')?.classList.remove('hide');
     $('#forgotPasswordForm')?.classList.add('hide');
+    $('#resetOtpPanel')?.classList.add('hide');
     if (form.elements.password) form.elements.password.value = '';
     if (form.elements.fullName) form.elements.fullName.value = '';
     if (form.elements.phone) form.elements.phone.value = '';
     if (form.elements.department) form.elements.department.value = '';
     if (form.elements.rollNo) form.elements.rollNo.value = '';
+    if (form.elements.email) form.elements.email.value = '';
+    if (form.elements.registrationOtp) form.elements.registrationOtp.value = '';
+    $('#registrationOtpPanel')?.classList.add('hide');
+    $('#emailWrap')?.classList.add('hide');
 
     modal.classList.add('open');
     renderMode();
@@ -300,42 +312,94 @@ function renderMode() {
     }
     const role = form?.elements.role?.value || 'student';
     $('#nameWrap')?.classList.toggle('hide', !registration);
+    $('#emailWrap')?.classList.toggle('hide', !registration);
+    if (!registration) $('#registrationOtpPanel')?.classList.add('hide');
     $('#roleWrap')?.classList.toggle('hide', false);
-    $('#deptWrap')?.classList.toggle('hide', !registration || role !== 'faculty');
+    $('#deptWrap')?.classList.toggle('hide', !registration || role === 'guest');
     $('#rollWrap')?.classList.toggle('hide', !registration || role !== 'student');
     $('#passwordWrap')?.classList.toggle('hide', false);
     $('#forgotLinkWrap')?.classList.toggle('hide', registration);
-    if (form?.elements.department) form.elements.department.required = registration && role === 'faculty';
+    if (form?.elements.department) form.elements.department.required = registration && role !== 'guest';
     if (form?.elements.rollNo) form.elements.rollNo.required = registration && role === 'student';
+    if (form?.elements.email) form.elements.email.required = registration;
     const password = form?.elements.password;
     if (password) password.autocomplete = registration ? 'new-password' : 'current-password';
     const submitButton = form?.querySelector('button[type="submit"]');
     if (submitButton) submitButton.textContent = registration ? 'Create account' : 'Continue ↗';
     if ($('#sub')) $('#sub').textContent = registration
-        ? 'Choose Student, Faculty or Guest. Students need a roll number; Faculty need a department; Guests need neither.'
+        ? 'Choose Student, Faculty or Guest. Students need a roll number and department; Faculty need a department; Guests need neither.'
         : 'Welcome to your campus portal';
     if ($('#msg')) $('#msg').textContent = '';
+}
+
+async function requestPasswordResetOtp() {
+    const form = $('#forgotPasswordForm');
+    const message = $('#resetMsg');
+    const body = {
+        email: String(form.elements.resetEmail.value || '').trim().toLowerCase(),
+        phone: String(form.elements.resetPhone.value || '').trim(),
+        rollNo: String(form.elements.resetRollNo.value || '').trim().toUpperCase()
+    };
+    if (!body.email || !/^\d{10}$/.test(body.phone) || !/^\d{2}[A-Z]{3}\d{3}$/.test(body.rollNo)) {
+        message.textContent = 'Enter your registered email, 10-digit mobile number and roll number (12ABC123).';
+        return;
+    }
+    const button = $('#requestResetOtp');
+    button.disabled = true; button.textContent = 'Sending OTP…';
+    try {
+        const data = await api('/auth/password-reset/request-otp', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+        $('#resetOtpPanel')?.classList.remove('hide');
+        message.textContent = data.message || 'OTP sent. Check your email.';
+    } catch (error) {
+        message.textContent = error.message || 'Could not send OTP.';
+    } finally {
+        button.disabled = false; button.textContent = 'Send password reset OTP';
+    }
 }
 
 async function resetForgottenPassword(event) {
     event.preventDefault();
     const form = event.currentTarget;
     const body = {
-        phone: String(form.elements.resetPhone.value || '').trim(),
-        rollNo: String(form.elements.resetRollNo.value || '').trim().toUpperCase(),
+        email: String(form.elements.resetEmail.value || '').trim().toLowerCase(),
+        otp: String(form.elements.resetOtp.value || '').trim(),
         newPassword: String(form.elements.newPassword.value || '')
     };
     const message = $('#resetMsg');
-    if (!/^\d{10}$/.test(body.phone) || !/^\d{2}[A-Z]{3}\d{3}$/.test(body.rollNo) || body.newPassword.length < 10) {
-        message.textContent = 'Enter your 10-digit mobile number, roll number (12ABC123), and a new password of at least 10 characters.'; return;
+    if (!body.email || !/^\d{6}$/.test(body.otp) || body.newPassword.length < 10) {
+        message.textContent = 'Enter your registered email, 6-digit OTP and a new password of at least 10 characters.'; return;
     }
     try {
-        const data = await api('/auth/reset-password', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
+        const data = await api('/auth/password-reset/confirm', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
         message.textContent = data.message || 'Password reset. You can now sign in.';
         $('#forgotPasswordForm')?.classList.add('hide');
         $('#authForm')?.classList.remove('hide');
+        $('#resetOtpPanel')?.classList.add('hide');
         mode = 'login'; renderMode();
     } catch (error) { message.textContent = error.message || 'Password reset failed.'; }
+}
+
+async function verifyRegistrationOtp() {
+    const form = $('#authForm');
+    const message = $('#msg');
+    const email = String(form.elements.email.value || '').trim().toLowerCase();
+    const otp = String(form.elements.registrationOtp.value || '').trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\d{6}$/.test(otp)) {
+        message.textContent = 'Enter the 6-digit OTP sent to your email.'; return;
+    }
+    const button = $('#verifyRegistrationOtp');
+    button.disabled = true; button.textContent = 'Verifying…';
+    try {
+        const data = await api('/auth/register/verify-otp', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, otp }) });
+        if (!data.token || !data.user) throw new Error('Account verification returned an invalid response.');
+        token = data.token; user = data.user;
+        localStorage.setItem('ruiks_token', token);
+        closeAuth(); dashboard();
+    } catch (error) {
+        message.textContent = error.message || 'OTP verification failed.';
+    } finally {
+        button.disabled = false; button.textContent = 'Verify email & create account';
+    }
 }
 
 /* =========================================================
@@ -382,20 +446,22 @@ async function handleAuth(event) {
             body = {
                 fullName: String(fields.get('fullName') || '').trim(),
                 phone: String(fields.get('phone') || '').trim(),
+                email: String(fields.get('email') || '').trim().toLowerCase(),
                 password: String(fields.get('password') || ''),
                 department: String(fields.get('department') || ''),
                 rollNo: String(fields.get('rollNo') || '').trim().toUpperCase(),
                 role: String(fields.get('role') || 'student')
             };
 
-            endpoint = '/auth/register';
+            endpoint = '/auth/register/request-otp';
 
             if (
                 !body.fullName ||
                 !body.phone ||
+                !body.email ||
                 !body.password ||
                 !['student', 'faculty', 'guest'].includes(body.role) ||
-                (body.role === 'faculty' && !body.department) ||
+                (body.role !== 'guest' && !body.department) ||
                 (body.role === 'student' && !body.rollNo)
             ) {
                 throw new Error('Please complete all registration fields.');
@@ -434,6 +500,13 @@ async function handleAuth(event) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(body)
         });
+
+        if (mode === 'register') {
+            $('#registrationOtpPanel')?.classList.remove('hide');
+            if (form.elements.registrationOtp) form.elements.registrationOtp.focus();
+            showMessage(data.message || 'OTP sent. Check your email, then enter the code below.');
+            return;
+        }
 
         if (!data.token || !data.user) {
             throw new Error('Invalid server response. Check your backend.');

@@ -27,13 +27,26 @@ A responsive, database-backed university knowledge and community portal. The pro
 2. Create a TiDB Cloud or compatible MySQL database.
 3. Run `database/schema.sql` in the database.
 4. Run `database/habitup.sql` in the same database.
-5. Copy `.env.example` to `.env` and enter your own database, JWT, Cloudinary and optional super-admin configuration.
+5. Copy `.env.example` to `.env` and enter your own database, JWT, Cloudinary, Gmail OTP and optional super-admin configuration.
 6. Install dependencies with `npm ci`.
 7. Run checks with `npm test`.
 8. Start the application with `npm start`.
 9. Open `http://localhost:3000`.
 
 The server applies selected additive schema migrations at startup. The base schema and HabitUp schema must still be installed before the first run.
+
+## Gmail email OTP configuration
+
+RUIKS sends 6-digit email OTPs for new-account verification and student password recovery using Gmail SMTP through Nodemailer. No SMS or DLT registration is used.
+
+1. Enable 2-Step Verification on the dedicated Gmail account used by the portal.
+2. Create a Google App Password for the mailer.
+3. Set `EMAIL_USER` to that Gmail address and `EMAIL_PASS` to the 16-character App Password in the private `.env` file or hosting environment variables. Do not use your normal Gmail password.
+4. Install dependencies with `npm install`, then start the server. The server automatically adds the `email` and `email_verified` user columns and creates `email_otp_verifications` on startup.
+
+Registration requires a working email address. The OTP expires after 5 minutes, allows at most 5 incorrect attempts, and can be resent after 30 seconds. Student password recovery requires the registered email, mobile number and roll number. Existing accounts created before email verification have no registered email until an email-address migration/linking workflow is provided; new registrations are verified before an account is created.
+
+Gmail personal accounts have sending limits and are not a high-volume transactional mail service. For production at scale, use a transactional email provider. Keep Gmail credentials private and never commit `.env`.
 
 ## Environment configuration
 

@@ -4990,3 +4990,8 @@ textarea:disabled {
 .youtube-home-card .youtube-home-thumbnail{border-radius:10px}
 .youtube-home-card .youtube-home-details{padding-top:9px}
 }
+
+/* Email OTP verification controls for account registration and recovery. */
+#registrationOtpPanel, #resetOtpPanel { display: grid; gap: 12px; margin-top: 12px; }
+#registrationOtpPanel.hide, #resetOtpPanel.hide { display: none; }
+.auth-otp-hint { color: #6b6473; font-size: 13px; margin: 0; }

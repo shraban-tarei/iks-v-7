@@ -12,6 +12,7 @@ const multer = require('multer');
 const cloudinary = require('cloudinary').v2;
 const path = require('path');
 const crypto = require('crypto');
+const nodemailer = require('nodemailer');
 
 const app = express();
 const PORT = Number(process.env.PORT || 3000);
@@ -254,6 +255,43 @@ const departments = [
 
 const validRoll = /^\d{2}[A-Z]{3}\d{3}$/;
 const passwordResetLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 5, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many password reset attempts. Try again later.' } });
+const emailOtpRequestLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 5, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many verification emails requested. Please try again later.' } });
+const emailOtpVerifyLimiter = rateLimit({ windowMs: 15 * 60 * 1000, limit: 10, standardHeaders: 'draft-7', legacyHeaders: false, message: { error: 'Too many OTP attempts. Please request a new code later.' } });
+
+const emailTransporter = (process.env.EMAIL_USER && process.env.EMAIL_PASS)
+    ? nodemailer.createTransport({
+        service: 'gmail',
+        auth: { user: process.env.EMAIL_USER, pass: process.env.EMAIL_PASS }
+    })
+    : null;
+
+function normalizeEmail(value) {
+    return String(value || '').trim().toLowerCase();
+}
+
+function hashEmailOtp(otp) {
+    return crypto.createHmac('sha256', process.env.JWT_SECRET).update(String(otp)).digest('hex');
+}
+
+async function sendEmailOtp(email, otp, purpose) {
+    if (!emailTransporter) {
+        const error = new Error('Email OTP is not configured. Add EMAIL_USER and EMAIL_PASS to the server environment.');
+        error.status = 503;
+        throw error;
+    }
+    const isRegistration = purpose === 'registration';
+    await emailTransporter.sendMail({
+        from: `\"Ravenshaw IKS Verification\" <${process.env.EMAIL_USER}>`,
+        to: email,
+        subject: isRegistration ? 'Verify your RUIKS account' : 'Reset your RUIKS password',
+        text: `Your RUIKS verification code is ${otp}. It expires in 5 minutes. Do not share this code with anyone.`,
+        html: `<div style=\"font-family:Arial,sans-serif;max-width:560px;margin:auto;padding:24px;color:#292238\"><h2>Ravenshaw University IKS Portal</h2><p>Your verification code is:</p><p style=\"font-size:32px;font-weight:700;letter-spacing:8px;color:#6b4b91\">${otp}</p><p>This code expires in 5 minutes. Do not share it with anyone.</p><p>If you did not request this code, you can ignore this email.</p></div>`
+    });
+}
+
+function makeEmailOtp() {
+    return String(crypto.randomInt(0, 1000000)).padStart(6, '0');
+}
 
 function sign(user) {
     return jwt.sign(
@@ -387,116 +425,169 @@ app.post('/api/assistant/chat', auth, assistantLimiter, asyncRoute(async (req, r
     }
 }));
 
-app.post('/api/auth/register', registrationLimiter, asyncRoute(async (req, res) => {
-    const {
-        fullName,
-        phone,
-        password,
-        department,
-        rollNo,
-        role: requestedRole
-    } = req.body;
-
+app.post('/api/auth/register/request-otp', registrationLimiter, emailOtpRequestLimiter, asyncRoute(async (req, res) => {
+    const { fullName, phone, password, department, rollNo, role: requestedRole } = req.body;
     const name = String(fullName || '').trim();
     const mobile = String(phone || '').trim();
+    const email = normalizeEmail(req.body.email);
     const roll = String(rollNo || '').trim().toUpperCase();
-
-    // Privileged roles are provisioned by an administrator, never self-selected.
     const allowedRegistrationRoles = ['student', 'faculty', 'guest'];
+
     if (!allowedRegistrationRoles.includes(requestedRole)) {
         return res.status(400).json({ error: 'New accounts can be created as Student, Faculty or Guest.' });
     }
     const accountRole = requestedRole;
-
     if (
-        name.length < 2 ||
-        name.length > 100 ||
-        !/^\d{10}$/.test(mobile) ||
-        typeof password !== 'string' ||
-        password.length < 10 ||
-        password.length > 128 ||
-        (
-            (accountRole === 'faculty' && !departments.includes(department)) ||
-            (accountRole === 'student' && !validRoll.test(roll))
-        )
+        name.length < 2 || name.length > 100 || !/^\d{10}$/.test(mobile) ||
+        !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254 ||
+        typeof password !== 'string' || password.length < 10 || password.length > 128 ||
+        ((accountRole !== 'guest' && !departments.includes(department)) ||
+         (accountRole === 'student' && !validRoll.test(roll)))
     ) {
-        return res.status(400).json({
-            error: 'Check your name, phone number, password and the required role details.'
-        });
+        return res.status(400).json({ error: 'Check your name, email, phone number, password and required role details.' });
     }
 
-    const hash = await bcrypt.hash(password, 12);
-
-    const [result] = await db.execute(
-        `INSERT INTO users
-        (full_name, phone, password_hash, department, roll_no, role)
-        VALUES (?, ?, ?, ?, ?, ?)`,
-        [
-            name,
-            mobile,
-            hash,
-            accountRole === 'faculty' ? department : null,
-            accountRole === 'student' ? roll : null,
-            accountRole
-        ]
+    const [existing] = await db.execute(
+        `SELECT id FROM users WHERE phone = ? OR email = ? OR (? <> '' AND roll_no = ?) LIMIT 1`,
+        [mobile, email, accountRole === 'student' ? roll : '', accountRole === 'student' ? roll : '']
     );
+    if (existing.length) return res.status(409).json({ error: 'An account with this phone number, email or roll number already exists.' });
 
-    const user = {
-        id: result.insertId,
-        full_name: name,
-        phone: mobile,
-        department: accountRole === 'faculty' ? department : null,
-        roll_no: accountRole === 'student' ? roll : null,
-        role: accountRole
-    };
+    const [pending] = await db.execute(
+        `SELECT last_sent_at FROM email_otp_verifications WHERE purpose = 'registration' AND identity = ? ORDER BY id DESC LIMIT 1`,
+        [email]
+    );
+    if (pending.length && Date.now() - new Date(pending[0].last_sent_at).getTime() < 30000) {
+        return res.status(429).json({ error: 'Please wait 30 seconds before requesting another OTP.' });
+    }
 
-    res.status(201).json({
-        token: sign(user),
-        user
-    });
+    await db.execute('DELETE FROM email_otp_verifications WHERE expires_at < UTC_TIMESTAMP()');
+    const otp = makeEmailOtp();
+    const passwordHash = await bcrypt.hash(password, 12);
+    const payload = JSON.stringify({ fullName: name, phone: mobile, email, passwordHash, department: accountRole !== 'guest' ? department : null, rollNo: accountRole === 'student' ? roll : null, role: accountRole });
+    await db.execute(`DELETE FROM email_otp_verifications WHERE purpose = 'registration' AND identity = ?`, [email]);
+    await db.execute(
+        `INSERT INTO email_otp_verifications (purpose, identity, email, otp_hash, payload, expires_at, attempts, last_sent_at)
+         VALUES ('registration', ?, ?, ?, ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 5 MINUTE), 0, UTC_TIMESTAMP())`,
+        [email, email, hashEmailOtp(otp), payload]
+    );
+    try {
+        await sendEmailOtp(email, otp, 'registration');
+    } catch (error) {
+        await db.execute(`DELETE FROM email_otp_verifications WHERE purpose = 'registration' AND identity = ?`, [email]);
+        throw error;
+    }
+    res.json({ message: 'A 6-digit verification code has been sent to your email. It expires in 5 minutes.', email });
 }));
 
-// =====================================================
-// 7A. PHONE + ROLL NUMBER PASSWORD RESET (NO SMS OTP)
-// =====================================================
+app.post('/api/auth/register/verify-otp', emailOtpVerifyLimiter, asyncRoute(async (req, res) => {
+    const email = normalizeEmail(req.body.email);
+    const otp = String(req.body.otp || '').trim();
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\d{6}$/.test(otp)) {
+        return res.status(400).json({ error: 'Enter a valid email address and 6-digit OTP.' });
+    }
+    const [rows] = await db.execute(
+        `SELECT * FROM email_otp_verifications WHERE purpose = 'registration' AND identity = ? LIMIT 1`, [email]
+    );
+    const record = rows[0];
+    if (!record || new Date(record.expires_at).getTime() <= Date.now()) {
+        if (record) await db.execute('DELETE FROM email_otp_verifications WHERE id = ?', [record.id]);
+        return res.status(400).json({ error: 'OTP expired. Please request a new verification code.' });
+    }
+    if (Number(record.attempts) >= 5) {
+        await db.execute('DELETE FROM email_otp_verifications WHERE id = ?', [record.id]);
+        return res.status(429).json({ error: 'Too many incorrect attempts. Request a new OTP.' });
+    }
+    if (!crypto.timingSafeEqual(Buffer.from(record.otp_hash, 'hex'), Buffer.from(hashEmailOtp(otp), 'hex'))) {
+        await db.execute('UPDATE email_otp_verifications SET attempts = attempts + 1 WHERE id = ?', [record.id]);
+        return res.status(400).json({ error: 'Incorrect OTP. Please try again.' });
+    }
 
-app.post('/api/auth/reset-password', passwordResetLimiter, asyncRoute(async (req, res) => {
+    const payload = JSON.parse(record.payload);
+    const [existing] = await db.execute(
+        `SELECT id FROM users WHERE phone = ? OR email = ? OR (? <> '' AND roll_no = ?) LIMIT 1`,
+        [payload.phone, payload.email, payload.rollNo || '', payload.rollNo || '']
+    );
+    if (existing.length) {
+        await db.execute('DELETE FROM email_otp_verifications WHERE id = ?', [record.id]);
+        return res.status(409).json({ error: 'An account with this phone number, email or roll number already exists.' });
+    }
+
+    const [result] = await db.execute(
+        `INSERT INTO users (full_name, phone, email, email_verified, password_hash, department, roll_no, role)
+         VALUES (?, ?, ?, 1, ?, ?, ?, ?)`,
+        [payload.fullName, payload.phone, payload.email, payload.passwordHash, payload.department, payload.rollNo, payload.role]
+    );
+    await db.execute('DELETE FROM email_otp_verifications WHERE id = ?', [record.id]);
+    const user = { id: result.insertId, full_name: payload.fullName, phone: payload.phone, email: payload.email, email_verified: 1, department: payload.department, roll_no: payload.rollNo, role: payload.role };
+    res.status(201).json({ token: sign(user), user });
+}));
+
+// Email OTP password recovery for student accounts.
+app.post('/api/auth/password-reset/request-otp', passwordResetLimiter, emailOtpRequestLimiter, asyncRoute(async (req, res) => {
     const phone = String(req.body.phone || '').trim();
     const rollNo = String(req.body.rollNo || '').trim().toUpperCase();
-    const newPassword = req.body.newPassword;
-
-    if (
-        !/^\d{10}$/.test(phone) ||
-        !validRoll.test(rollNo) ||
-        typeof newPassword !== 'string' ||
-        newPassword.length < 10 ||
-        newPassword.length > 128
-    ) {
-        return res.status(400).json({
-            error: 'Enter a valid 10-digit mobile number, student roll number and a password of at least 10 characters.'
-        });
+    const email = normalizeEmail(req.body.email);
+    if (!/^\d{10}$/.test(phone) || !validRoll.test(rollNo) || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+        return res.status(400).json({ error: 'Enter your registered email, 10-digit mobile number and student roll number.' });
     }
-
     const [users] = await db.execute(
-        "SELECT id FROM users WHERE phone = ? AND roll_no = ? AND role = 'student' LIMIT 1",
-        [phone, rollNo]
+        `SELECT id FROM users WHERE phone = ? AND roll_no = ? AND email = ? AND role = 'student' LIMIT 1`,
+        [phone, rollNo, email]
     );
+    if (!users.length) return res.status(404).json({ error: 'No student account matches those details.' });
 
-    if (!users.length) {
-        return res.status(404).json({
-            error: 'No student account matches that mobile number and roll number.'
-        });
+    const [pending] = await db.execute(
+        `SELECT last_sent_at FROM email_otp_verifications WHERE purpose = 'password_reset' AND identity = ? ORDER BY id DESC LIMIT 1`, [email]
+    );
+    if (pending.length && Date.now() - new Date(pending[0].last_sent_at).getTime() < 30000) {
+        return res.status(429).json({ error: 'Please wait 30 seconds before requesting another OTP.' });
     }
-
-    const passwordHash = await bcrypt.hash(newPassword, 12);
+    await db.execute('DELETE FROM email_otp_verifications WHERE expires_at < UTC_TIMESTAMP()');
+    const otp = makeEmailOtp();
+    await db.execute(`DELETE FROM email_otp_verifications WHERE purpose = 'password_reset' AND identity = ?`, [email]);
     await db.execute(
-        'UPDATE users SET password_hash = ? WHERE id = ?',
-        [passwordHash, users[0].id]
+        `INSERT INTO email_otp_verifications (purpose, identity, email, otp_hash, payload, expires_at, attempts, last_sent_at)
+         VALUES ('password_reset', ?, ?, ?, ?, DATE_ADD(UTC_TIMESTAMP(), INTERVAL 5 MINUTE), 0, UTC_TIMESTAMP())`,
+        [email, email, hashEmailOtp(otp), JSON.stringify({ userId: users[0].id })]
     );
+    try {
+        await sendEmailOtp(email, otp, 'password_reset');
+    } catch (error) {
+        await db.execute(`DELETE FROM email_otp_verifications WHERE purpose = 'password_reset' AND identity = ?`, [email]);
+        throw error;
+    }
+    res.json({ message: 'A password-reset OTP has been sent to your registered email.' });
+}));
 
-    res.json({
-        message: 'Password changed successfully. You can now sign in with your new password.'
-    });
+app.post('/api/auth/password-reset/confirm', passwordResetLimiter, emailOtpVerifyLimiter, asyncRoute(async (req, res) => {
+    const email = normalizeEmail(req.body.email);
+    const otp = String(req.body.otp || '').trim();
+    const newPassword = req.body.newPassword;
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || !/^\d{6}$/.test(otp) || typeof newPassword !== 'string' || newPassword.length < 10 || newPassword.length > 128) {
+        return res.status(400).json({ error: 'Enter your email, 6-digit OTP and a password of at least 10 characters.' });
+    }
+    const [rows] = await db.execute(
+        `SELECT * FROM email_otp_verifications WHERE purpose = 'password_reset' AND identity = ? LIMIT 1`, [email]
+    );
+    const record = rows[0];
+    if (!record || new Date(record.expires_at).getTime() <= Date.now()) {
+        if (record) await db.execute('DELETE FROM email_otp_verifications WHERE id = ?', [record.id]);
+        return res.status(400).json({ error: 'OTP expired. Please request a new code.' });
+    }
+    if (Number(record.attempts) >= 5) {
+        await db.execute('DELETE FROM email_otp_verifications WHERE id = ?', [record.id]);
+        return res.status(429).json({ error: 'Too many incorrect attempts. Request a new OTP.' });
+    }
+    if (!crypto.timingSafeEqual(Buffer.from(record.otp_hash, 'hex'), Buffer.from(hashEmailOtp(otp), 'hex'))) {
+        await db.execute('UPDATE email_otp_verifications SET attempts = attempts + 1 WHERE id = ?', [record.id]);
+        return res.status(400).json({ error: 'Incorrect OTP. Please try again.' });
+    }
+    const payload = JSON.parse(record.payload);
+    const passwordHash = await bcrypt.hash(newPassword, 12);
+    await db.execute('UPDATE users SET password_hash = ? WHERE id = ?', [passwordHash, payload.userId]);
+    await db.execute('DELETE FROM email_otp_verifications WHERE id = ?', [record.id]);
+    res.json({ message: 'Password changed successfully. You can now sign in.' });
 }));
 
 // =====================================================
@@ -2300,16 +2391,10 @@ app.use('/api', (req, res) => {
 // =====================================================
 
 app.use((error, req, res, next) => {
-    console.error('Server error details:', {
-    method: req.method,
-    path: req.originalUrl,
-    code: error.code,
-    message: error.message,
-    errno: error.errno,
-    sqlState: error.sqlState,
-    fatal: error.fatal,
-    stack: error.stack
-});
+    console.error(
+        'Server error:',
+        error.code || error.message
+    );
 
     if (res.headersSent) return next(error);
 
@@ -2430,6 +2515,30 @@ async function startServer() {
         await ensureColumn('users', 'department', 'VARCHAR(100) NULL');
         await ensureColumn('users', 'avatar_url', 'TEXT NULL');
         await ensureColumn('users', 'semester', 'TINYINT UNSIGNED NULL');
+        await ensureColumn('users', 'email', 'VARCHAR(254) NULL');
+        await ensureColumn('users', 'email_verified', 'TINYINT(1) NOT NULL DEFAULT 0');
+        const [emailIndexes] = await db.query(
+            `SELECT INDEX_NAME FROM information_schema.STATISTICS
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users' AND COLUMN_NAME = 'email'`
+        );
+        if (!emailIndexes.some(index => index.INDEX_NAME === 'uq_users_email')) {
+            await db.query('CREATE UNIQUE INDEX uq_users_email ON users (email)');
+        }
+        await db.query(`
+            CREATE TABLE IF NOT EXISTS email_otp_verifications (
+                id BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+                purpose ENUM('registration','password_reset') NOT NULL,
+                identity VARCHAR(254) NOT NULL,
+                email VARCHAR(254) NOT NULL,
+                otp_hash CHAR(64) NOT NULL,
+                payload TEXT NOT NULL,
+                expires_at DATETIME NOT NULL,
+                attempts TINYINT UNSIGNED NOT NULL DEFAULT 0,
+                last_sent_at DATETIME NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                INDEX idx_email_otp_lookup (purpose, identity)
+            )
+        `);
         await ensureColumn('direct_messages', 'photo_url', 'TEXT NULL');
         await ensureColumn('direct_messages', 'message_text', 'TEXT NULL');
         await ensureColumn('direct_messages', 'created_at', 'TIMESTAMP DEFAULT CURRENT_TIMESTAMP');
